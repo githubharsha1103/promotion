@@ -102,7 +102,7 @@ class SchedulerService:
         self._wake = asyncio.Event()
         self._reconcile_guard = asyncio.Lock()
         self._recovery_notification_guard = asyncio.Lock()
-        self._workers: dict[str, tuple[str, asyncio.Task]] = {}
+        self._workers: dict[str, tuple[str, asyncio.Task, list[str]]] = {}
         self._assignment_counts: dict[tuple[str, str], int] = {}
         self._reconnect_attempts: dict[str, int] = {}
         self._reconnect_after: dict[str, float] = {}
@@ -392,7 +392,7 @@ class SchedulerService:
         accounts = {str(item.get("id")): item for item in self.account_repository.list()
                     if str(item.get("id")) in set(account_ids)}
         active = {str(account_id): (str(campaign_id), task)
-                  for account_id, (campaign_id, task) in self._workers.items()
+                  for account_id, (campaign_id, task, targets) in self._workers.items()
                   if not task.done() and str(campaign_id) in campaign_ids}
         all_events = ([item for item in self.reporting_service.repository.list()
                        if item.get("record_type") == "event"]
@@ -491,6 +491,20 @@ class SchedulerService:
                         item.get("id") != daily_record.get("id") for item in daily_limits
                     ):
                         daily_limits.append(daily_record)
+            eligible_targets = [
+                target for target in targets
+                if target.get("opted_in") is True
+                and self.daily_limit_service is not None
+                and self.daily_limit_service.active_for(
+                    account_id, target.get("telegram_user_id"),
+                    str(target.get("username", "")),
+                ) is None
+                and (self.restriction_service is None or self.restriction_service.active_for(
+                    account_id, str(target.get("id", "")),
+                    target_bot_id=target.get("telegram_user_id"),
+                    username=target.get("username"),
+                ) is None)
+            ]
             all_targets_daily_limited = bool(target_ids) and len(daily_limits) >= len(target_ids)
             last_error = next((str(task.get("last_error")) for task in sorted(
                 tasks, key=lambda value: str(value.get("updated_at", "")), reverse=True
@@ -526,7 +540,7 @@ class SchedulerService:
                     {
                         "target_username": item.get("target_username", "unknown"),
                         "matched_phrase": item.get("matched_phrase", ""),
-                        "next_eligibility_at": item.get("next_eligibility_at", ""),
+                        "detected_operating_day": item.get("detected_operating_day", ""),
                     }
                     for item in daily_limits
                 ],
@@ -582,6 +596,20 @@ class SchedulerService:
         self._validate_settings(settings)
         self.repository.save_config(asdict(settings))
         self._settings = settings
+        if self.daily_limit_service is not None:
+            self.daily_limit_service.set_operating_window(
+                settings.operating_start, settings.timezone,
+            )
+        execution_settings = getattr(self.execution_service.client_manager, "settings", None)
+        if execution_settings is not None:
+            if isinstance(execution_settings, dict):
+                execution_settings["scheduler_timezone"] = settings.timezone
+                execution_settings["scheduler_operating_start"] = settings.operating_start
+            else:
+                execution_settings.scheduler_timezone = settings.timezone
+                execution_settings.scheduler_operating_start = settings.operating_start
+        if self.daily_limit_service is not None:
+            self.daily_limit_service.operating_start = self._parse_time(settings.operating_start)
         self._wake.set()
         return settings
 
@@ -789,7 +817,7 @@ class SchedulerService:
         self._wake.set()
         await self._coordinator
         self._coordinator = None
-        workers = [task for _, task in self._workers.values()]
+        workers = [task for _, task, _ in self._workers.values()]
         if workers:
             await asyncio.gather(*workers, return_exceptions=True)
         self._workers.clear()
@@ -959,6 +987,7 @@ class SchedulerService:
     async def _reconcile_once(self) -> None:
         now = datetime.now(ZoneInfo(self._settings.timezone))
         if self.daily_limit_service is not None:
+            self.daily_limit_service.operating_start = self._parse_time(self._settings.operating_start)
             await asyncio.to_thread(self.daily_limit_service.expire_due)
         self._schedule_due_reports(now)
         period = self._period(now)
@@ -1029,24 +1058,22 @@ class SchedulerService:
             maximum = min(maximum, 1)
 
         # Retire completed work and start another configured-cycle round.
-        for account_id, (campaign_id, task) in list(self._workers.items()):
+        for account_id, (campaign_id, task, runtime_targets) in list(self._workers.items()):
             if task.done():
                 try:
                     task.result()
                 except Exception as exc:
                     logger.warning("Scheduled account worker failed (account_id=%s, error=%s)", account_id, type(exc).__name__)
                 if (str(account_id), str(campaign_id)) not in self._recovery_no_repeat_pairs:
-                    self.execution_service.reset_scheduled_account_round(
-                        campaign_id, account_id, target_ids=self._configured_target_ids(),
-                    )
+                    self.execution_service.reset_scheduled_account_round(campaign_id, account_id)
                 self._workers.pop(account_id, None)
 
         # Existing workers keep their safe execution unit; no new work is assigned
         # to an account that became unavailable or lost every eligible pair.
-        for account_id, (campaign_id, _task) in list(self._workers.items()):
-            if account_id not in eligible_ids or campaign_id not in {
-                c["id"] for c in eligible_by_account.get(account_id, [])
-            }:
+        for account_id, (campaign_id, _task, running_targets) in list(self._workers.items()):
+            eligible_targets = next((set(c["target_ids"]) for c in eligible_by_account.get(account_id, [])
+                                     if str(c["id"]) == str(campaign_id)), set())
+            if account_id not in eligible_ids or not set(running_targets).intersection(eligible_targets):
                 runtime = self.execution_service._scheduled_runtimes.get(account_id)
                 if runtime is not None:
                     runtime.stop.set()
@@ -1065,7 +1092,7 @@ class SchedulerService:
             if not choices:
                 continue
             campaign = min(choices, key=lambda item: (
-                sum(1 for assigned_campaign, _ in self._workers.values()
+                sum(1 for assigned_campaign, _, _ in self._workers.values()
                     if assigned_campaign == str(item["id"])),
                 self._assignment_counts.get((account_id, str(item["id"])), 0),
                 str(item["id"]),
@@ -1096,7 +1123,11 @@ class SchedulerService:
                 campaign_id, account_id, target_ids=campaign.get("target_ids"),
             )
             if task is not None:
-                self._workers[account_id] = (campaign_id, task)
+                running_targets = list(campaign.get("target_ids", []))
+                runtime = self.execution_service._scheduled_runtimes.get(account_id)
+                if runtime is not None:
+                    runtime.continuous = True
+                self._workers[account_id] = (campaign_id, task, running_targets)
                 task.add_done_callback(lambda _task: self._wake.set())
                 key = (account_id, campaign_id)
                 self._assignment_counts[key] = self._assignment_counts.get(key, 0) + 1
@@ -1113,7 +1144,7 @@ class SchedulerService:
 
         active_accounts = set(self._workers)
         idle = sorted(eligible_ids - active_accounts)
-        running_campaigns = sorted({campaign_id for campaign_id, _ in self._workers.values()})
+        running_campaigns = sorted({campaign_id for campaign_id, _, _ in self._workers.values()})
         restricted = self._restricted_pairs(campaigns)
         self._state = SchedulerState.RUNNING if active_accounts else SchedulerState.WAITING
         self._update_snapshot(period, sorted(eligible_ids), sorted(active_accounts), idle,
@@ -1121,14 +1152,14 @@ class SchedulerService:
         self._persist_state()
 
     async def _settle_workers(self, *, reset_rounds: bool = True) -> None:
-        workers = [task for _, task in self._workers.values()]
+        workers = [task for _, task, _ in self._workers.values()]
         if workers:
             await asyncio.gather(*workers, return_exceptions=True)
-        for account_id, (campaign_id, task) in list(self._workers.items()):
+        for account_id, (campaign_id, task, runtime_targets) in list(self._workers.items()):
             if (reset_rounds and task.done()
                     and (str(account_id), str(campaign_id)) not in self._recovery_no_repeat_pairs):
                 self.execution_service.reset_scheduled_account_round(
-                    campaign_id, account_id, target_ids=self._configured_target_ids(),
+                    campaign_id, account_id, target_ids=runtime_targets,
                 )
         self._workers.clear()
 
@@ -1215,7 +1246,7 @@ class SchedulerService:
                 if not await manager.is_authorized(account_id):
                     self._record_skip(account_id, "account_unavailable")
                     continue
-                viable_pair = False
+                eligible_targets = []
                 for target_id in campaign.get("target_ids", []):
                     target = self.execution_service.targets.get(str(target_id)) or {}
                     if target.get("opted_in") is not True:
@@ -1242,12 +1273,14 @@ class SchedulerService:
                     except Exception:
                         restriction = {"status": "unknown"}
                     if restriction is None:
-                        viable_pair = True
-                        break
-                    self._record_skip(account_id, "account_target_restricted", str(target_id),
-                                      str(restriction.get("id", "unknown")))
-                if viable_pair:
-                    eligible.setdefault(account_id, []).append(campaign)
+                        eligible_targets.append(str(target_id))
+                    else:
+                        self._record_skip(account_id, "account_target_restricted", str(target_id),
+                                          str(restriction.get("id", "unknown")))
+                if eligible_targets:
+                    eligible.setdefault(account_id, []).append({
+                        **campaign, "target_ids": eligible_targets,
+                    })
         return eligible
 
     def _record_skip(self, account_id: str, reason: str, target_id: str = "", restriction_id: str = "") -> None:
@@ -1379,7 +1412,7 @@ class SchedulerService:
                         "assignment_id", None,
                     ),
                 }
-                for account_id, (campaign_id, task) in getattr(self, "_workers", {}).items()
+                for account_id, (campaign_id, task, _targets) in getattr(self, "_workers", {}).items()
                 if not task.done()
             },
             "snapshot": getattr(self, "_snapshot", {}),

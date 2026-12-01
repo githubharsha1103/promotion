@@ -3,6 +3,7 @@
 import asyncio
 from dataclasses import dataclass, field
 from contextlib import asynccontextmanager
+from datetime import datetime, time, timedelta
 import logging
 from pathlib import Path
 import time
@@ -10,6 +11,7 @@ import re
 import unicodedata
 from typing import Awaitable, Callable
 import uuid
+from zoneinfo import ZoneInfo
 
 from telethon.errors import FloodWaitError
 from telethon.tl import types
@@ -68,6 +70,7 @@ class _Runtime:
     scheduled_campaign_id: str | None = None
     assignment_id: str | None = None
     scheduled_target_ids: list[str] = field(default_factory=list)
+    continuous: bool = False
     started_at: float = field(default_factory=time.monotonic)
 
 
@@ -80,7 +83,7 @@ class _TargetOptedOut(Exception):
 
 
 class _TargetDailyLimitReached(Exception):
-    """Stop all account work for a target until its daily reset."""
+    """Skip this account-target pair for the current operating day."""
 
 
 class _RestrictionCheckUnavailable(Exception):
@@ -503,6 +506,27 @@ class CampaignExecutionService:
         """Make completed scheduled cycles repeat while retaining audit counters."""
         campaign = self.get(str(campaign_id))
         if campaign is None:
+            return
+        if self._is_standalone_scheduled(str(campaign_id)):
+            total_cycles = int(campaign.get("total_cycles", 1))
+            for task in self.task_records(str(campaign_id)):
+                if (str(task.get("account_id")) != str(account_id)
+                        or task.get("status") == "restricted"
+                        or int(task.get("next_cycle", 1)) <= total_cycles):
+                    continue
+                target = self.targets.get(str(task.get("target_id", ""))) or {}
+                active_limit = (
+                    self.daily_limit_service.active_for(
+                        str(account_id), target.get("telegram_user_id"),
+                        str(target.get("username", "")),
+                    ) if self.daily_limit_service is not None else None
+                )
+                if active_limit is None:
+                    self._task_store(str(campaign_id)).update(task["id"], {
+                        "next_cycle": 1, "status": "pending", "phase": "idle",
+                        "search_started": False, "last_error": None,
+                        "updated_at": self._now(),
+                    })
             return
         selected_targets = ({str(value) for value in target_ids}
                             if target_ids is not None else None)
@@ -956,7 +980,15 @@ class CampaignExecutionService:
                     self._mark_target_restricted(campaign, account_id, target_id, detected)
                     continue
                 if int(task.get("next_cycle", 1)) > int(campaign.get("total_cycles", 1)):
-                    continue
+                    if runtime.continuous:
+                        reset_at = self._operating_window_reset_at()
+                        await self._set_task_async(campaign, account_id, target_id, {
+                            "next_cycle": 1, "status": "pending", "phase": "idle",
+                            "search_started": False, "last_error": None,
+                        })
+                        task = await self._task_for_async(campaign["id"], account_id, target_id) or task
+                    else:
+                        continue
                 daily_limit = (
                     self.daily_limit_service.active_for(
                         account_id, target.get("telegram_user_id"),
@@ -1048,7 +1080,31 @@ class CampaignExecutionService:
                     if recovery_task.get("status") in {"verification_paused", "verification_failed"}:
                         continue
 
-                for cycle in range(int(task.get("next_cycle", 1)), int(campaign["total_cycles"]) + 1):
+                initial_task = (await self._task_for_async(
+                    campaign["id"], account_id, target_id,
+                )) or task
+                next_cycle = int(initial_task.get("next_cycle", 1))
+                if runtime.continuous and next_cycle > int(campaign["total_cycles"]):
+                    while next_cycle > int(campaign["total_cycles"]):
+                        reset_at = self._operating_window_reset_at()
+                        if reset_at <= self._scheduled_now():
+                            break
+                        await self._wait_until_operating_reset(reset_at, runtime)
+                        if runtime.stop.is_set() or runtime.pause.is_set():
+                            return
+                        refreshed = await self._task_for_async(
+                            campaign["id"], account_id, target_id,
+                        )
+                        if refreshed is None or refreshed.get("status") != "daily_limit_reached":
+                            next_cycle = int((refreshed or {}).get("next_cycle", next_cycle))
+                            break
+                    if next_cycle > int(campaign["total_cycles"]):
+                        next_cycle = 1
+                        await self._set_task_async(campaign, account_id, target_id, {
+                            "next_cycle": 1, "status": "pending", "phase": "idle",
+                            "search_started": False, "last_error": None,
+                        })
+                for cycle in range(next_cycle, int(campaign["total_cycles"]) + 1):
                     if self._normal_suspension_requested(runtime, account_id):
                         self._suspend_normal_account(campaign, account_id, runtime)
                         return
@@ -1057,6 +1113,8 @@ class CampaignExecutionService:
                     task = (await self._task_for_async(
                         campaign["id"], account_id, target_id,
                     )) or task
+                    if runtime.continuous and int(task.get("next_cycle", 1)) > int(campaign["total_cycles"]):
+                        break
                     if task.get("status") in {"restricted", "verification_paused", "verification_failed"}:
                         break
                     detected = self.ban_detection.result_for(account_id, target_id)
@@ -2293,6 +2351,15 @@ class CampaignExecutionService:
             event = self._daily_limit_events.get(key)
             if event is not None:
                 event.clear()
+        if record.get("status") == "Expired":
+            for task in self.task_records(SCHEDULED_PROMOTION_ID):
+                if str(task.get("daily_limit_record_id", "")) == str(record.get("id", "")):
+                    self._task_store(SCHEDULED_PROMOTION_ID).update(task["id"], {
+                        "status": "pending", "phase": "idle", "next_cycle": 1,
+                        "current_cycle": None, "search_started": False,
+                        "daily_limit_record_id": None, "last_error": None,
+                        "updated_at": self._now(),
+                    })
         bot_id = record.get("target_bot_id")
         if bot_id is not None:
             self.ban_detection.clear_daily_limit(int(bot_id))
@@ -2395,7 +2462,7 @@ class CampaignExecutionService:
                     "search_started": False,
                     "restriction_reason": "Daily Limit Reached",
                     "daily_limit_record_id": str(record.get("id", "")),
-                    "daily_limit_until": str(record.get("next_eligibility_at", "")),
+                    "daily_limit_operating_day": str(record.get("detected_operating_day", "")),
                     "last_error": "Daily Limit Reached",
                     "updated_at": self._now(),
                 },
@@ -2458,13 +2525,43 @@ class CampaignExecutionService:
             except asyncio.TimeoutError:
                 return
             await self._raise_if_banned_async(account_id, target_id)
-            if daily_limit_event.is_set():
-                target = await self._storage_io(self.targets.get, str(target_id)) or {}
-                await self._raise_if_daily_limited_async(
-                    account_id, target.get("telegram_user_id"), str(target.get("username", "")),
-                )
-            if verification_event.is_set():
-                self._raise_if_verification_paused(account_id, target_id, campaign_id)
+
+    def _scheduled_now(self) -> datetime:
+        settings = self.client_manager.settings
+        timezone_name = (settings.get("scheduler_timezone", "Asia/Kolkata")
+                         if isinstance(settings, dict) else getattr(settings, "scheduler_timezone", "Asia/Kolkata"))
+        return datetime.now(ZoneInfo(str(timezone_name)))
+
+    def _operating_window_reset_at(self) -> datetime:
+        now = self._scheduled_now()
+        settings = self.client_manager.settings
+        raw = (settings.get("scheduler_operating_start", "15:00")
+               if isinstance(settings, dict) else getattr(settings, "scheduler_operating_start", "15:00"))
+        hour, minute = (int(part) for part in str(raw).split(":"))
+        start = time(hour, minute)
+        local_time = now.timetz().replace(tzinfo=None)
+        reset_day = now.date() + timedelta(days=1) if local_time >= start else now.date()
+        return datetime.combine(reset_day, start, now.tzinfo)
+
+    async def _wait_until_operating_reset(self, reset_at: datetime, runtime: _Runtime) -> None:
+        while not runtime.stop.is_set() and not runtime.pause.is_set():
+            remaining = (reset_at - self._scheduled_now()).total_seconds()
+            if remaining <= 0:
+                return
+            try:
+                await asyncio.wait_for(self._wait_runtime_signal(runtime), timeout=min(remaining, 30.0))
+            except asyncio.TimeoutError:
+                continue
+
+    async def _wait_runtime_signal(self, runtime: _Runtime) -> None:
+        stop_task = asyncio.create_task(runtime.stop.wait())
+        pause_task = asyncio.create_task(runtime.pause.wait())
+        done, pending = await asyncio.wait(
+            {stop_task, pause_task}, return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
 
     async def _notify(self, runtime: _Runtime, campaign: dict | None) -> None:
         if runtime.callback is not None and campaign is not None:

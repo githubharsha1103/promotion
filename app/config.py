@@ -31,7 +31,8 @@ class Settings(BaseSettings):
         "your account is blocked|access to this bot has been denied"
     )
     daily_chat_limit_phrases: str = ""
-    daily_chat_limit_reset_time: str = "00:00"
+    scheduler_timezone: str = "Asia/Kolkata"
+    scheduler_operating_start: str = "15:00"
 
     telegram_api_id: int | None = Field(
         default=None, validation_alias=AliasChoices("TELEGRAM_API_ID", "API_ID")

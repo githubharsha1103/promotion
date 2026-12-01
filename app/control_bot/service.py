@@ -565,16 +565,13 @@ class ControlBotService:
         if self._application is None or self.settings.admin_id is None:
             raise RuntimeError("Control bot is unavailable for owner notifications")
         detected_at = self._format_dashboard_datetime(record.get("detected_at")) or "unavailable"
-        next_eligibility = (
-            self._format_dashboard_datetime(record.get("next_eligibility_at")) or "unavailable"
-        )
         text = (
             "⏳ Daily Limit Reached\n"
             f"Account: {record.get('account_name') or 'Unnamed account'}\n"
             f"Target bot: @{str(record.get('target_username') or 'unknown').lstrip('@')}\n"
             f"Matched phrase: {record.get('matched_phrase') or 'unavailable'}\n"
             f"Detected: {detected_at}\n"
-            f"Expected reset: {next_eligibility}"
+            "Skipped for the current operating day; other eligible accounts and targets continue."
         )
         await self._application.bot.send_message(chat_id=self.settings.admin_id, text=text)
 
@@ -892,11 +889,9 @@ class ControlBotService:
             if reason:
                 lines.append(f"Reason: {reason}")
             for limit in row.get("daily_limits", []):
-                reset = self._format_dashboard_datetime(limit.get("next_eligibility_at"))
                 lines.append(
                     f"Daily Limit Reached · @{str(limit.get('target_username') or 'unknown').lstrip('@')}"
                     + (f" · phrase: {limit.get('matched_phrase')}" if limit.get("matched_phrase") else "")
-                    + (f" · eligible {reset}" if reset else "")
                 )
         if not accounts:
             lines.append("\nNo accounts are available for this promotion.")
@@ -965,9 +960,7 @@ class ControlBotService:
             if detected:
                 lines.append(f"Detected: {detected}")
             if record.get("record_type") == "daily_chat_limit":
-                reset = self._format_dashboard_datetime(record.get("next_eligibility_at"))
-                if reset:
-                    lines.append(f"Next eligibility: {reset}")
+                lines.append(f"Skipped for operating day: {record.get('detected_operating_day', 'unknown')}")
         if not selected:
             lines.append("\nNo promotion restrictions are recorded.")
         rows = []
@@ -1302,7 +1295,6 @@ class ControlBotService:
         account_label = self._restriction_account_label(str(record.get("account_id", "")))
         if record.get("record_type") == "daily_chat_limit":
             detected = self._format_dashboard_datetime(record.get("detected_at")) or "unavailable"
-            reset = self._format_dashboard_datetime(record.get("next_eligibility_at")) or "unavailable"
             await query.edit_message_text(
                 "\n".join([
                     "Daily chat limit details",
@@ -1312,7 +1304,7 @@ class ControlBotService:
                     f"Target Telegram user ID: {record.get('target_bot_id', 'unavailable')}",
                     f"Matched phrase: {record.get('matched_phrase', 'unavailable')}",
                     f"Detected at: {detected}",
-                    f"Next eligibility: {reset}",
+                    f"Skipped for operating day: {record.get('detected_operating_day', 'unavailable')}",
                     f"Original message: {str(record.get('original_message') or '')[:1000] or 'unavailable'}",
                 ]),
                 reply_markup=InlineKeyboardMarkup([[

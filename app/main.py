@@ -52,7 +52,8 @@ async def lifespan(application: FastAPI):
     restriction_service = RestrictionService(RestrictionRepository(settings.records_dir))
     daily_limit_service = DailyChatLimitService(
         DailyLimitRepository(settings.records_dir),
-        reset_time=settings.daily_chat_limit_reset_time,
+        operating_start=settings.scheduler_operating_start,
+        timezone_name=settings.scheduler_timezone,
     )
     daily_limit_service.load_active()
     campaign_execution = CampaignExecutionService(
