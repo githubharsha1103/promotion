@@ -507,27 +507,6 @@ class CampaignExecutionService:
         campaign = self.get(str(campaign_id))
         if campaign is None:
             return
-        if self._is_standalone_scheduled(str(campaign_id)):
-            total_cycles = int(campaign.get("total_cycles", 1))
-            for task in self.task_records(str(campaign_id)):
-                if (str(task.get("account_id")) != str(account_id)
-                        or task.get("status") == "restricted"
-                        or int(task.get("next_cycle", 1)) <= total_cycles):
-                    continue
-                target = self.targets.get(str(task.get("target_id", ""))) or {}
-                active_limit = (
-                    self.daily_limit_service.active_for(
-                        str(account_id), target.get("telegram_user_id"),
-                        str(target.get("username", "")),
-                    ) if self.daily_limit_service is not None else None
-                )
-                if active_limit is None:
-                    self._task_store(str(campaign_id)).update(task["id"], {
-                        "next_cycle": 1, "status": "pending", "phase": "idle",
-                        "search_started": False, "last_error": None,
-                        "updated_at": self._now(),
-                    })
-            return
         selected_targets = ({str(value) for value in target_ids}
                             if target_ids is not None else None)
         for target_id in campaign.get("target_ids", []):
@@ -980,15 +959,7 @@ class CampaignExecutionService:
                     self._mark_target_restricted(campaign, account_id, target_id, detected)
                     continue
                 if int(task.get("next_cycle", 1)) > int(campaign.get("total_cycles", 1)):
-                    if runtime.continuous:
-                        reset_at = self._operating_window_reset_at()
-                        await self._set_task_async(campaign, account_id, target_id, {
-                            "next_cycle": 1, "status": "pending", "phase": "idle",
-                            "search_started": False, "last_error": None,
-                        })
-                        task = await self._task_for_async(campaign["id"], account_id, target_id) or task
-                    else:
-                        continue
+                    continue
                 daily_limit = (
                     self.daily_limit_service.active_for(
                         account_id, target.get("telegram_user_id"),
@@ -1084,26 +1055,6 @@ class CampaignExecutionService:
                     campaign["id"], account_id, target_id,
                 )) or task
                 next_cycle = int(initial_task.get("next_cycle", 1))
-                if runtime.continuous and next_cycle > int(campaign["total_cycles"]):
-                    while next_cycle > int(campaign["total_cycles"]):
-                        reset_at = self._operating_window_reset_at()
-                        if reset_at <= self._scheduled_now():
-                            break
-                        await self._wait_until_operating_reset(reset_at, runtime)
-                        if runtime.stop.is_set() or runtime.pause.is_set():
-                            return
-                        refreshed = await self._task_for_async(
-                            campaign["id"], account_id, target_id,
-                        )
-                        if refreshed is None or refreshed.get("status") != "daily_limit_reached":
-                            next_cycle = int((refreshed or {}).get("next_cycle", next_cycle))
-                            break
-                    if next_cycle > int(campaign["total_cycles"]):
-                        next_cycle = 1
-                        await self._set_task_async(campaign, account_id, target_id, {
-                            "next_cycle": 1, "status": "pending", "phase": "idle",
-                            "search_started": False, "last_error": None,
-                        })
                 for cycle in range(next_cycle, int(campaign["total_cycles"]) + 1):
                     if self._normal_suspension_requested(runtime, account_id):
                         self._suspend_normal_account(campaign, account_id, runtime)
@@ -1382,7 +1333,10 @@ class CampaignExecutionService:
                     wait_id=wait_id, seconds=wait_seconds,
                 )
             await self._set_task_async(
-                campaign, account_id, target_id, {"flood_wait_seconds": wait_seconds},
+                campaign, account_id, target_id, {
+                    "flood_wait_seconds": wait_seconds,
+                    "flood_wait_started_at": self._now(),
+                },
             )
             daily_limit = await self._wait_for_daily_limit(
                 wait_seconds, daily_event, account_id, target_bot_id, username,
@@ -1403,6 +1357,10 @@ class CampaignExecutionService:
                     campaign_id=campaign_id, account_id=account_id, target_id=target_id,
                 )
             await self._finish_task_async(task, success=False, error="FloodWaitError")
+            await self._set_task_async(campaign, account_id, target_id, {
+                "flood_wait_seconds": 0,
+                "flood_wait_started_at": None,
+            })
             await self._notify(runtime, await self._get_async(campaign_id))
             logger.warning("Campaign account is waiting for Telegram FloodWait (%s seconds)", wait_seconds)
             return False
@@ -2352,17 +2310,29 @@ class CampaignExecutionService:
             if event is not None:
                 event.clear()
         if record.get("status") == "Expired":
-            for task in self.task_records(SCHEDULED_PROMOTION_ID):
-                if str(task.get("daily_limit_record_id", "")) == str(record.get("id", "")):
-                    self._task_store(SCHEDULED_PROMOTION_ID).update(task["id"], {
-                        "status": "pending", "phase": "idle", "next_cycle": 1,
-                        "current_cycle": None, "search_started": False,
-                        "daily_limit_record_id": None, "last_error": None,
-                        "updated_at": self._now(),
-                    })
+            self._wake_daily_limited_assignments(record)
         bot_id = record.get("target_bot_id")
         if bot_id is not None:
             self.ban_detection.clear_daily_limit(int(bot_id))
+
+    def _wake_daily_limited_assignments(self, record: dict) -> None:
+        record_id = str(record.get("id", ""))
+        for task in self.task_records(SCHEDULED_PROMOTION_ID):
+            if str(task.get("daily_limit_record_id", "")) != record_id:
+                continue
+            self._task_store(SCHEDULED_PROMOTION_ID).update(task["id"], {
+                "status": "pending", "phase": "idle", "next_cycle": 1,
+                "current_cycle": None, "search_started": False,
+                "daily_limit_record_id": None, "last_error": None,
+                "updated_at": self._now(),
+            })
+        if self._scheduled_event_recorder is not None:
+            self._scheduled_event_recorder(
+                "daily_limit_cleared",
+                identity=f"daily-limit-cleared:{record_id}",
+                account_id=str(record.get("account_id", "")),
+                target_id=str(record.get("target_id", "")),
+            )
 
     def _signal_daily_limit(self, result: DailyChatLimitDetectionResult) -> None:
         event = self._daily_limit_event(

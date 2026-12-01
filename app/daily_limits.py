@@ -72,7 +72,7 @@ class DailyChatLimitService:
     def active_for(
         self, account_id: str, target_bot_id: int | str | None, username: str,
     ) -> dict | None:
-        now = datetime.now(_IST)
+        now = datetime.now(self.timezone)
         for key in self.target_keys(target_bot_id, username, account_id):
             record = self._active_by_key.get(key)
             if record is None:

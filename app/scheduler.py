@@ -59,6 +59,10 @@ class SchedulerService:
         defaults.update({key: value for key, value in stored_config.items() if key in defaults})
         self._settings = SchedulerSettings(**defaults)
         self.repository.save_config(asdict(self._settings))
+        if self.daily_limit_service is not None:
+            self.daily_limit_service.set_operating_window(
+                self._settings.operating_start, self._settings.timezone,
+            )
         self._ensure_scheduled_promotion_model()
         state = repository.get_state()
         self._enabled = bool(state.get("enabled", False))
@@ -394,9 +398,6 @@ class SchedulerService:
         active = {str(account_id): (str(campaign_id), task)
                   for account_id, (campaign_id, task, targets) in self._workers.items()
                   if not task.done() and str(campaign_id) in campaign_ids}
-        all_events = ([item for item in self.reporting_service.repository.list()
-                       if item.get("record_type") == "event"]
-                      if self.reporting_service is not None else [])
         scheduled_tasks = self.execution_service.task_records(SCHEDULED_PROMOTION_ID)
         now = datetime.now(ZoneInfo(self._settings.timezone))
         operating_day = self._operating_day(now)
@@ -409,22 +410,6 @@ class SchedulerService:
         if self._parse_time(self._settings.operating_start) > self._parse_time(self._settings.operating_end):
             window_end += timedelta(days=1)
         effective_end = min(now, window_end)
-        scheduled_campaign_ids = {SCHEDULED_PROMOTION_ID}
-        parsed_events = []
-        for item in all_events:
-            if str(item.get("campaign_id", "")) not in scheduled_campaign_ids:
-                continue
-            if item.get("target_id") is not None and str(item.get("target_id")) not in set(target_ids):
-                continue
-            try:
-                occurred = datetime.fromisoformat(str(item["occurred_at"]))
-                if occurred.tzinfo is None:
-                    occurred = occurred.replace(tzinfo=timezone.utc)
-                occurred = occurred.astimezone(now.tzinfo)
-            except (KeyError, ValueError):
-                continue
-            if window_start <= occurred <= effective_end:
-                parsed_events.append({**item, "_occurred": occurred})
         tasks_by_account: dict[str, list[dict]] = {}
         for task in scheduled_tasks:
             account_id = str(task.get("account_id", ""))
@@ -433,35 +418,29 @@ class SchedulerService:
             account_id: sum(max(0, int(task.get("successful", 0))) for task in tasks)
             for account_id, tasks in tasks_by_account.items()
         }
-        window_by_account: dict[str, int] = {}
-        for event in parsed_events:
-            if event.get("event_type") == "cycle_completed":
-                account_id = str(event.get("account_id", ""))
-                window_by_account[account_id] = window_by_account.get(account_id, 0) + 1
-
-        completed_waits = {
-            str(item.get("wait_id")) for item in all_events
-            if item.get("event_type") == "flood_wait_completed" and item.get("wait_id")
+        window_by_account = {
+            account_id: sum(
+                max(0, int(task.get("successful", 0)))
+                for task in tasks
+                if str(task.get("updated_at", "")) >= window_start.isoformat()
+            )
+            for account_id, tasks in tasks_by_account.items()
         }
         rate_limited_until: dict[str, datetime] = {}
-        for event in all_events:
-            if event.get("record_type") != "event" or event.get("event_type") != "flood_wait":
-                continue
-            wait_id = str(event.get("wait_id", ""))
-            if not wait_id or wait_id in completed_waits:
-                continue
-            try:
-                wait_start = datetime.fromisoformat(str(event["occurred_at"]))
-                if wait_start.tzinfo is None:
-                    wait_start = wait_start.replace(tzinfo=timezone.utc)
-                until = wait_start.astimezone(now.tzinfo) + timedelta(
-                    seconds=max(0, int(event.get("seconds", 0)))
-                )
-            except (KeyError, ValueError, TypeError):
-                continue
-            account_id = str(event.get("account_id", ""))
-            if until > now and until > rate_limited_until.get(account_id, now):
-                rate_limited_until[account_id] = until
+        for account_id, tasks in tasks_by_account.items():
+            seconds = max((int(task.get("flood_wait_seconds", 0) or 0) for task in tasks), default=0)
+            last_wait = max((str(task.get("flood_wait_started_at", "")) for task in tasks
+                             if int(task.get("flood_wait_seconds", 0) or 0) > 0), default="")
+            if last_wait:
+                try:
+                    wait_start = datetime.fromisoformat(last_wait)
+                    if wait_start.tzinfo is None:
+                        wait_start = wait_start.replace(tzinfo=timezone.utc)
+                    until = wait_start.astimezone(now.tzinfo) + timedelta(seconds=seconds)
+                    if until > now:
+                        rate_limited_until[account_id] = until
+                except ValueError:
+                    pass
 
         restricted_pairs = self._restricted_pairs([{
             "account_ids": account_ids, "target_ids": target_ids,
@@ -491,20 +470,6 @@ class SchedulerService:
                         item.get("id") != daily_record.get("id") for item in daily_limits
                     ):
                         daily_limits.append(daily_record)
-            eligible_targets = [
-                target for target in targets
-                if target.get("opted_in") is True
-                and self.daily_limit_service is not None
-                and self.daily_limit_service.active_for(
-                    account_id, target.get("telegram_user_id"),
-                    str(target.get("username", "")),
-                ) is None
-                and (self.restriction_service is None or self.restriction_service.active_for(
-                    account_id, str(target.get("id", "")),
-                    target_bot_id=target.get("telegram_user_id"),
-                    username=target.get("username"),
-                ) is None)
-            ]
             all_targets_daily_limited = bool(target_ids) and len(daily_limits) >= len(target_ids)
             last_error = next((str(task.get("last_error")) for task in sorted(
                 tasks, key=lambda value: str(value.get("updated_at", "")), reverse=True
@@ -520,14 +485,14 @@ class SchedulerService:
                 account_state = "Rate Limited"
             elif account.get("authenticated") is not True:
                 account_state = "Unavailable"
-            elif not await self.execution_service.client_manager.is_connected(account_id) or not await self.execution_service.client_manager.is_authorized(account_id):
-                account_state = "Unavailable"
             elif self._manually_paused:
                 account_state = "Paused"
             elif worker:
                 account_state = "Running"
-            else:
+            elif account_id in eligible:
                 account_state = "Waiting"
+            else:
+                account_state = "Unavailable"
             all_account_rows.append({
                 "account_id": account_id,
                 "account_name": str(account.get("name") or account.get("phone") or "Unnamed account"),
@@ -609,7 +574,7 @@ class SchedulerService:
                 execution_settings.scheduler_timezone = settings.timezone
                 execution_settings.scheduler_operating_start = settings.operating_start
         if self.daily_limit_service is not None:
-            self.daily_limit_service.operating_start = self._parse_time(settings.operating_start)
+            self.daily_limit_service.set_operating_window(settings.operating_start, settings.timezone)
         self._wake.set()
         return settings
 
@@ -987,7 +952,9 @@ class SchedulerService:
     async def _reconcile_once(self) -> None:
         now = datetime.now(ZoneInfo(self._settings.timezone))
         if self.daily_limit_service is not None:
-            self.daily_limit_service.operating_start = self._parse_time(self._settings.operating_start)
+            self.daily_limit_service.set_operating_window(
+                self._settings.operating_start, self._settings.timezone,
+            )
             await asyncio.to_thread(self.daily_limit_service.expire_due)
         self._schedule_due_reports(now)
         period = self._period(now)
@@ -1054,8 +1021,6 @@ class SchedulerService:
         eligible_ids = set(eligible_by_account)
         self.execution_service.release_scheduled_account_claims(keep=eligible_ids)
         maximum = min(self._concurrency(len(eligible_ids), period), len(eligible_ids))
-        if self.promotion_config().get("execution_mode", "sequential") == "sequential":
-            maximum = min(maximum, 1)
 
         # Retire completed work and start another configured-cycle round.
         for account_id, (campaign_id, task, runtime_targets) in list(self._workers.items()):
@@ -1065,7 +1030,9 @@ class SchedulerService:
                 except Exception as exc:
                     logger.warning("Scheduled account worker failed (account_id=%s, error=%s)", account_id, type(exc).__name__)
                 if (str(account_id), str(campaign_id)) not in self._recovery_no_repeat_pairs:
-                    self.execution_service.reset_scheduled_account_round(campaign_id, account_id)
+                    self.execution_service.reset_scheduled_account_round(
+                        campaign_id, account_id, target_ids=runtime_targets,
+                    )
                 self._workers.pop(account_id, None)
 
         # Existing workers keep their safe execution unit; no new work is assigned
@@ -1124,9 +1091,6 @@ class SchedulerService:
             )
             if task is not None:
                 running_targets = list(campaign.get("target_ids", []))
-                runtime = self.execution_service._scheduled_runtimes.get(account_id)
-                if runtime is not None:
-                    runtime.continuous = True
                 self._workers[account_id] = (campaign_id, task, running_targets)
                 task.add_done_callback(lambda _task: self._wake.set())
                 key = (account_id, campaign_id)

@@ -694,8 +694,7 @@ class ControlBotService:
         if self.scheduler_service is None or query.message is None:
             await self._edit_dashboard_message(query, "Promotion scheduling is unavailable.")
             return
-        data = (await self.scheduler_service.refresh_promotion_dashboard_data(page)
-                if refresh else await self.scheduler_service.promotion_dashboard_data(page))
+        data = await self.scheduler_service.promotion_dashboard_data(page)
         if not data.get("configured"):
             markup = InlineKeyboardMarkup([
                 [InlineKeyboardButton("📝 Configure Promotion", callback_data="promo:configure")],
@@ -844,8 +843,7 @@ class ControlBotService:
         )
 
     async def _show_promotion_activity(self, query, page: int = 0, *, refresh: bool = False) -> None:
-        data = (await self.scheduler_service.refresh_promotion_dashboard_data(page)
-                if refresh else await self.scheduler_service.promotion_dashboard_data(page))
+        data = await self.scheduler_service.promotion_dashboard_data(page)
         accounts = data.get("accounts", [])
         page_count = max(1, data.get("account_pages", 1))
         page = min(max(0, page), page_count - 1)
@@ -1733,9 +1731,7 @@ class ControlBotService:
         if parts[0] == "promo" and (
             data in {
                 "promo:save", "promo:start", "promo:pause", "promo:resume",
-                "promo:refresh",
             }
-            or (len(parts) == 3 and parts[1] == "activity_refresh")
             or (len(parts) == 3 and parts[1] == "report")
         ):
             return "scheduler" if parts[1] != "report" else "report"
@@ -1861,8 +1857,12 @@ class ControlBotService:
                 await query.edit_message_text("Promotion scheduling is unavailable.")
                 return
             admin_id = self.settings.admin_id
-            if admin_id is None:
-                await query.edit_message_text("Owner configuration is unavailable.")
+            if (admin_id is None or update.effective_user is None
+                    or update.effective_user.id != admin_id
+                    or query.message.chat.type != "private"):
+                await self._edit_dashboard_message(
+                    query, "Promotion controls are available to the configured owner in a private chat.",
+                )
                 return
             if len(parts) == 2 and parts[1] in {"dashboard", "refresh"}:
                 await self._show_promotion_dashboard(query, 0, refresh=parts[1] == "refresh")
