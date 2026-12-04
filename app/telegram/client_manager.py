@@ -13,6 +13,7 @@ from app.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
 _SAFE_ACCOUNT_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_RESTORE_CONCURRENCY = 10
 
 
 class TelegramClientManager:
@@ -165,34 +166,40 @@ class TelegramClientManager:
 
         results: dict[str, bool] = {}
         try:
-            accounts = account_repository.list()
+            accounts = await asyncio.to_thread(account_repository.list)
         except Exception as exc:
             logger.error("Could not read saved Telegram accounts (error=%s)", type(exc).__name__)
             return results
 
-        for account in accounts:
+        slots = asyncio.Semaphore(_RESTORE_CONCURRENCY)
+
+        async def restore(account: dict) -> tuple[str, bool | None]:
             account_id = str(account.get("id", ""))
             if not account_id or account.get("authenticated") is not True:
-                continue
+                return account_id, None
             try:
-                if not self.session_file_exists(account_id):
-                    logger.info("Skipping saved account without session file")
-                    continue
-                results[account_id] = await self.connect(account_id)
+                async with slots:
+                    if not self.session_file_exists(account_id):
+                        logger.info("Skipping saved account without session file")
+                        return account_id, None
+                    return account_id, await self.connect(account_id)
             except Exception as exc:
                 # A malformed account or one account's failure must not prevent others starting.
                 logger.warning(
                     "Could not restore Telegram account (error=%s)",
                     type(exc).__name__,
                 )
-                if account_id:
-                    results[account_id] = False
+                return account_id, False if account_id else None
+
+        restored = await asyncio.gather(*(restore(account) for account in accounts))
+        results.update({account_id: connected for account_id, connected in restored
+                        if account_id and connected is not None})
         return results
 
     async def disconnect_all(self) -> None:
         """Disconnect all clients independently, even if one disconnect fails."""
 
-        for account_id in list(self._clients):
+        async def disconnect_one(account_id: str) -> None:
             try:
                 await self.disconnect(account_id)
             except Exception as exc:
@@ -200,3 +207,11 @@ class TelegramClientManager:
                     "Telegram account shutdown disconnect failed (error=%s)",
                     type(exc).__name__,
                 )
+
+        slots = asyncio.Semaphore(_RESTORE_CONCURRENCY)
+
+        async def bounded_disconnect(account_id: str) -> None:
+            async with slots:
+                await disconnect_one(account_id)
+
+        await asyncio.gather(*(bounded_disconnect(account_id) for account_id in tuple(self._clients)))

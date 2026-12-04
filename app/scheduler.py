@@ -14,6 +14,7 @@ from app.campaigns.execution_service import SCHEDULED_PROMOTION_ID
 
 logger = logging.getLogger(__name__)
 _RECONCILE_SECONDS = 10
+_RECONNECT_CONCURRENCY = 10
 
 
 class SchedulerState(str, Enum):
@@ -337,7 +338,7 @@ class SchedulerService:
             raise ValueError("Promotion not configured")
         if self._recovery_confirmation_required:
             raise ValueError("Confirm scheduler recovery before starting promotion")
-        if not self._schedulable_campaigns():
+        if not await asyncio.to_thread(self._schedulable_campaigns):
             raise ValueError("The configured target or scheduled promotion content is unavailable.")
         promotion_model = self.execution_service.scheduled_promotion_model() or {}
         if promotion_model is None or not isinstance(promotion_model.get("target_configs"), dict):
@@ -365,7 +366,7 @@ class SchedulerService:
             raise ValueError("Promotion not configured")
         if self._recovery_confirmation_required:
             raise ValueError("Confirm scheduler recovery before resuming promotion")
-        if not self._schedulable_campaigns():
+        if not await asyncio.to_thread(self._schedulable_campaigns):
             raise ValueError("The configured target or scheduled promotion content is unavailable.")
         promotion_model = self.execution_service.scheduled_promotion_model() or {}
         if promotion_model is None or not isinstance(promotion_model.get("target_configs"), dict):
@@ -387,18 +388,23 @@ class SchedulerService:
         target_ids = [str(item) for item in target_ids if item]
         if not target_ids:
             return {"configured": False, "status": self.status()}
-        targets = [self.execution_service.targets.get(target_id) or {} for target_id in target_ids]
-        campaigns = self._schedulable_campaigns()
+        targets = await asyncio.gather(*(
+            asyncio.to_thread(self.execution_service.targets.get, target_id)
+            for target_id in target_ids
+        ))
+        targets = [target or {} for target in targets]
+        campaigns = await asyncio.to_thread(self._schedulable_campaigns)
         campaign_ids = {str(item["id"]) for item in campaigns}
-        account_ids = sorted(
-            str(item.get("id")) for item in self.account_repository.list() if item.get("id")
-        )
-        accounts = {str(item.get("id")): item for item in self.account_repository.list()
+        account_records = await asyncio.to_thread(self.account_repository.list)
+        account_ids = sorted(str(item.get("id")) for item in account_records if item.get("id"))
+        accounts = {str(item.get("id")): item for item in account_records
                     if str(item.get("id")) in set(account_ids)}
         active = {str(account_id): (str(campaign_id), task)
                   for account_id, (campaign_id, task, targets) in self._workers.items()
                   if not task.done() and str(campaign_id) in campaign_ids}
-        scheduled_tasks = self.execution_service.task_records(SCHEDULED_PROMOTION_ID)
+        scheduled_tasks = await asyncio.to_thread(
+            self.execution_service.task_records, SCHEDULED_PROMOTION_ID,
+        )
         now = datetime.now(ZoneInfo(self._settings.timezone))
         operating_day = self._operating_day(now)
         window_start = datetime.combine(
@@ -521,6 +527,7 @@ class SchedulerService:
                 "Rate Limited", "Unavailable",
             )
         }
+        scheduled_model = await asyncio.to_thread(self.execution_service.scheduled_promotion_model)
         return {
             "configured": True, "promotion": config,
             "target_username": ", @".join(
@@ -530,8 +537,7 @@ class SchedulerService:
             "status": current, "accounts": account_rows, "account_page": page,
             "account_pages": page_count, "account_count": len(account_ids),
             "promotion_content_available": bool(
-                self.execution_service.scheduled_promotion_model()
-                and (self.execution_service.scheduled_promotion_model() or {}).get("target_configs")
+                scheduled_model and scheduled_model.get("target_configs")
             ),
             "eligible_total": len(eligible), "running_accounts": state_counts["Running"],
             "idle_accounts": state_counts["Waiting"],
@@ -698,7 +704,7 @@ class SchedulerService:
         campaign_ids = set()
         if resume:
             try:
-                campaigns = self._schedulable_campaigns()
+                campaigns = await asyncio.to_thread(self._schedulable_campaigns)
                 eligible = await self._eligible_by_account(campaigns)
                 eligible_accounts = set(eligible)
                 campaign_ids = {str(item["id"]) for rows in eligible.values() for item in rows}
@@ -973,7 +979,7 @@ class SchedulerService:
             self.execution_service.release_scheduled_account_claims()
             self._state = (SchedulerState.AWAITING_RECOVERY_CONFIRMATION
                            if self._enabled else SchedulerState.DISABLED)
-            campaigns = self._schedulable_campaigns()
+            campaigns = await asyncio.to_thread(self._schedulable_campaigns)
             eligible = sorted(await self._eligible_by_account(campaigns))
             maximum = self._concurrency(len(eligible), period) if period != "inactive" else 0
             self._update_snapshot(period, eligible, [], eligible, [], now,
@@ -984,7 +990,7 @@ class SchedulerService:
             self.execution_service.stop_scheduled_assignments()
             await self._settle_workers(reset_rounds=False)
             self.execution_service.release_scheduled_account_claims()
-            campaigns = self._schedulable_campaigns()
+            campaigns = await asyncio.to_thread(self._schedulable_campaigns)
             eligible = sorted(await self._eligible_by_account(campaigns))
             self._state = SchedulerState.PAUSED
             self._update_snapshot(period, eligible, [], eligible, [], now,
@@ -996,14 +1002,14 @@ class SchedulerService:
             await self._settle_workers()
             self.execution_service.release_scheduled_account_claims()
             self._state = SchedulerState.WAITING
-            campaigns = self._schedulable_campaigns()
+            campaigns = await asyncio.to_thread(self._schedulable_campaigns)
             eligible = sorted(await self._eligible_by_account(campaigns))
             self._update_snapshot(period, eligible, [], eligible, [], now,
                                   restricted=self._restricted_pairs(campaigns), maximum=0)
             self._persist_state()
             return
 
-        campaigns = self._schedulable_campaigns()
+        campaigns = await asyncio.to_thread(self._schedulable_campaigns)
         eligible_by_account = await self._eligible_by_account(campaigns)
         now = datetime.now(ZoneInfo(self._settings.timezone))
         period = self._period(now)
@@ -1166,16 +1172,46 @@ class SchedulerService:
         if self._recovery_no_repeat_day and current_day != self._recovery_no_repeat_day:
             self._recovery_no_repeat_pairs.clear()
             self._recovery_no_repeat_day = None
-        accounts = {str(item.get("id")): item for item in self.account_repository.list()
+        account_records = await asyncio.to_thread(self.account_repository.list)
+        accounts = {str(item.get("id")): item for item in account_records
                     if item.get("authenticated") is True}
-        eligible: dict[str, list[dict]] = {}
+        target_ids = sorted({str(target_id) for campaign in campaigns
+                             for target_id in campaign.get("target_ids", [])})
+        target_records = await asyncio.gather(*(
+            asyncio.to_thread(self.execution_service.targets.get, target_id)
+            for target_id in target_ids
+        ))
+        targets = {target_id: target or {} for target_id, target in zip(target_ids, target_records)}
+        reconnect_slots = asyncio.Semaphore(_RECONNECT_CONCURRENCY)
         manager = self.execution_service.client_manager
+        scheduled_account_ids = sorted({
+            str(account_id) for campaign in campaigns
+            for account_id in campaign.get("account_ids", [])
+            if str(account_id) in accounts
+        })
+
+        async def connected(account_id: str) -> bool:
+            async with reconnect_slots:
+                return await self._ensure_scheduled_account_connected(account_id, manager)
+
+        connected_accounts = await asyncio.gather(*(
+            connected(account_id)
+            for account_id in scheduled_account_ids
+        ))
+        connection_states = dict(zip(
+            scheduled_account_ids,
+            connected_accounts,
+        ))
+        eligible: dict[str, list[dict]] = {}
         for campaign in campaigns:
             for account_id in campaign.get("account_ids", []):
                 account_id = str(account_id)
                 if (str(campaign.get("id", "")) != SCHEDULED_PROMOTION_ID
                         and (account_id, str(campaign.get("id", ""))) in self._recovery_no_repeat_pairs):
-                    tasks = [task for task in self.execution_service.task_records(str(campaign["id"]))
+                    campaign_tasks = await asyncio.to_thread(
+                        self.execution_service.task_records, str(campaign["id"]),
+                    )
+                    tasks = [task for task in campaign_tasks
                              if str(task.get("account_id")) == account_id]
                     if tasks and all(
                         task.get("status") == "restricted"
@@ -1186,33 +1222,12 @@ class SchedulerService:
                 if account_id not in accounts:
                     self._record_skip(account_id, "account_not_authenticated")
                     continue
-                if not await manager.is_connected(account_id):
-                    if time_module.monotonic() < self._reconnect_after.get(account_id, 0):
-                        self._record_skip(account_id, "account_unavailable")
-                        continue
-                    try:
-                        connected = await manager.connect(account_id)
-                    except Exception as exc:
-                        logger.warning(
-                            "Could not reconnect scheduled account (account_id=%s, error=%s)",
-                            account_id, type(exc).__name__,
-                        )
-                        connected = False
-                    if not connected:
-                        attempts = self._reconnect_attempts.get(account_id, 0) + 1
-                        self._reconnect_attempts[account_id] = attempts
-                        delay = min(300.0, _RECONCILE_SECONDS * (2 ** min(attempts - 1, 5)))
-                        self._reconnect_after[account_id] = time_module.monotonic() + delay
-                        self._record_skip(account_id, "account_unavailable")
-                        continue
-                    self._reconnect_attempts.pop(account_id, None)
-                    self._reconnect_after.pop(account_id, None)
-                if not await manager.is_authorized(account_id):
+                if not connection_states.get(account_id, False):
                     self._record_skip(account_id, "account_unavailable")
                     continue
                 eligible_targets = []
                 for target_id in campaign.get("target_ids", []):
-                    target = self.execution_service.targets.get(str(target_id)) or {}
+                    target = targets.get(str(target_id), {})
                     if target.get("opted_in") is not True:
                         self._record_skip(account_id, "target_not_opted_in", str(target_id))
                         continue
@@ -1246,6 +1261,36 @@ class SchedulerService:
                         **campaign, "target_ids": eligible_targets,
                     })
         return eligible
+
+    async def _ensure_scheduled_account_connected(self, account_id: str, manager) -> bool:
+        """Reconnect accounts independently with bounded fan-out."""
+        try:
+            if not await manager.is_connected(account_id):
+                if time_module.monotonic() < self._reconnect_after.get(account_id, 0):
+                    return False
+                try:
+                    connected = await manager.connect(account_id)
+                except Exception as exc:
+                    logger.warning(
+                        "Could not reconnect scheduled account (account_id=%s, error=%s)",
+                        account_id, type(exc).__name__,
+                    )
+                    connected = False
+                if not connected:
+                    attempts = self._reconnect_attempts.get(account_id, 0) + 1
+                    self._reconnect_attempts[account_id] = attempts
+                    delay = min(300.0, _RECONCILE_SECONDS * (2 ** min(attempts - 1, 5)))
+                    self._reconnect_after[account_id] = time_module.monotonic() + delay
+                    return False
+                self._reconnect_attempts.pop(account_id, None)
+                self._reconnect_after.pop(account_id, None)
+            return await manager.is_authorized(account_id)
+        except Exception as exc:
+            logger.warning(
+                "Scheduled account availability check failed (account_id=%s, error=%s)",
+                account_id, type(exc).__name__,
+            )
+            return False
 
     def _record_skip(self, account_id: str, reason: str, target_id: str = "", restriction_id: str = "") -> None:
         if not self._reporting_active_now():

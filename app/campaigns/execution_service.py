@@ -156,8 +156,8 @@ class CampaignExecutionService:
         self._account_locks: dict[str, asyncio.Lock] = {}
         self._rotation_locks: dict[str, asyncio.Lock] = {}
         self._guard = asyncio.Lock()
-        self._storage_io_slots = asyncio.Semaphore(4)
-        self._campaign_state_lock = asyncio.Lock()
+        self._storage_io_slots = asyncio.Semaphore(16)
+        self._campaign_state_locks: dict[str, asyncio.Lock] = {}
         self._scheduled_event_recorder = None
         self._scheduled_promotion_repository = None
         self._scheduled_task_store = JsonStore(campaign_repository.records_dir / "scheduled_promotion_tasks.json")
@@ -443,7 +443,8 @@ class CampaignExecutionService:
         lock = self.account_execution_lock(account_id)
         if lock.locked() or self.scheduled_account_claimed(account_id) or self.scheduled_assignment_active(account_id):
             return False
-        tasks = [task for task in self.task_records(campaign_id)
+        task_records = await self._storage_io(self.task_records, campaign_id)
+        tasks = [task for task in task_records
                  if str(task.get("account_id")) == account_id]
         checkpoints = dict(campaign.get("normal_suspension_checkpoints") or {})
         saved_tasks = checkpoints.get(account_id) or []
@@ -461,7 +462,9 @@ class CampaignExecutionService:
                     continue
                 target_id = str(saved.get("target_id", ""))
                 try:
-                    restriction = self._task_restriction({"account_id": account_id, "target_id": target_id})
+                    restriction = await self._storage_io(
+                        self._task_restriction, {"account_id": account_id, "target_id": target_id},
+                    )
                 except Exception:
                     return False
                 if restriction is not None:
@@ -477,19 +480,24 @@ class CampaignExecutionService:
             reasons = dict(campaign.get("suspension_reasons") or {})
             reasons.pop(account_id, None)
             checkpoints.pop(account_id, None)
-            self._update_campaign(campaign_id, {
+            await self._storage_io(self._update_campaign, campaign_id, {
                 "suspended_accounts": remaining_suspended,
                 "suspension_reasons": reasons,
                 "normal_suspension_checkpoints": checkpoints,
             })
             for target_id, restriction in newly_restricted:
-                self._mark_target_restricted(campaign, account_id, target_id, restriction)
+                await self._storage_io(
+                    self._mark_target_restricted, campaign, account_id, target_id, restriction,
+                )
             for task_id, restored in restorations:
-                self._task_store(campaign_id).update(task_id, restored)
+                await self._storage_io(self._task_store(campaign_id).update, task_id, restored)
             if not saved_tasks:
                 for task in tasks:
                     if task.get("status") == "suspended":
-                        self._task_store(campaign_id).update(task["id"], {"status": "pending", "phase": "idle"})
+                        await self._storage_io(
+                            self._task_store(campaign_id).update, task["id"],
+                            {"status": "pending", "phase": "idle"},
+                        )
             runtime = _Runtime(callback=callback)
             self._runtimes[campaign_id] = runtime
             await self._refresh_progress_async(
@@ -590,14 +598,14 @@ class CampaignExecutionService:
 
     async def recover_interrupted(self) -> None:
         """Fail uncertain in-flight operations rather than replaying them after restart."""
-        records = list(self.campaigns.list())
-        standalone = self.scheduled_promotion_model()
+        records = await self._storage_io(self.campaigns.list)
+        standalone = await self._storage_io(self.scheduled_promotion_model)
         if standalone is not None:
             records.append(standalone)
         for record in records:
             campaign_id = str(record.get("id", ""))
             campaign_running = record.get("status") == "running"
-            records = self.task_records(campaign_id)
+            records = await self._storage_io(self.task_records, campaign_id)
             interrupted = [
                 task for task in records
                 if (
@@ -614,22 +622,23 @@ class CampaignExecutionService:
             if not campaign_running and not interrupted:
                 continue
             campaign = (record if self._is_standalone_scheduled(campaign_id)
-                        else self._validated_campaign(campaign_id) or record)
+                        else await self._storage_io(self._validated_campaign, campaign_id) or record)
             if campaign_running and campaign.get("account_ids") and campaign.get("target_ids"):
-                self._ensure_tasks(campaign)
-            work = self.task_records(campaign_id) if campaign_running else interrupted
+                await self._storage_io(self._ensure_tasks, campaign)
+            work = (await self._storage_io(self.task_records, campaign_id)
+                    if campaign_running else interrupted)
             for task in work:
                 try:
-                    restriction = self._task_restriction(task)
+                    restriction = await self._storage_io(self._task_restriction, task)
                 except Exception as exc:
                     logger.warning("Could not check restriction during campaign recovery (error=%s)", type(exc).__name__)
-                    self._fail_target_remaining(
+                    await self._storage_io(self._fail_target_remaining,
                         campaign, str(task.get("account_id", "")), str(task.get("target_id", "")),
                         "restriction_store_unavailable",
                     )
                     continue
                 if restriction is not None:
-                    self._mark_target_restricted(
+                    await self._storage_io(self._mark_target_restricted,
                         campaign, str(task.get("account_id", "")), str(task.get("target_id", "")),
                         restriction,
                     )
@@ -638,7 +647,7 @@ class CampaignExecutionService:
                 if phase in {"preparing", "opening"}:
                     # No Telegram operation has started in these phases. Keep
                     # the cycle number so an explicit resume can safely retry it.
-                    self._task_store(campaign_id).update(task["id"], {
+                    await self._storage_io(self._task_store(campaign_id).update, task["id"], {
                         "phase": "idle", "current_cycle": None,
                         "search_started": False,
                         "last_error": "interrupted_before_send",
@@ -650,7 +659,9 @@ class CampaignExecutionService:
                             await self._recovery_stop(task)
                         except Exception as exc:
                             logger.warning("Campaign restart cleanup failed (error=%s)", type(exc).__name__)
-                    self._finish_task(task, success=False, error="interrupted_operation_not_replayed")
+                    await self._finish_task_async(
+                        task, success=False, error="interrupted_operation_not_replayed",
+                    )
             if campaign_running:
                 await self._refresh_progress_async(
                     campaign_id, status="paused", operation="paused after restart",
@@ -679,7 +690,7 @@ class CampaignExecutionService:
 
     async def pause(self, campaign_id: str) -> bool:
         runtime = self._runtimes.get(campaign_id)
-        campaign = self.get(campaign_id)
+        campaign = await self._get_async(campaign_id)
         if runtime is None or runtime.task is None or campaign is None or campaign.get("status") != "running":
             return False
         runtime.pause.set()
@@ -687,14 +698,14 @@ class CampaignExecutionService:
         return True
 
     async def resume(self, campaign_id: str, callback=None) -> bool:
-        campaign = self.get(campaign_id)
+        campaign = await self._get_async(campaign_id)
         if campaign is None or campaign.get("status") not in {"paused", "failed", "stopped"}:
             return False
         return await self.start(campaign_id, callback)
 
     async def stop(self, campaign_id: str) -> bool:
         runtime = self._runtimes.get(campaign_id)
-        campaign = self.get(campaign_id)
+        campaign = await self._get_async(campaign_id)
         if campaign is None or campaign.get("status") not in {"running", "paused"}:
             return False
         if runtime is None or runtime.task is None:
@@ -742,7 +753,7 @@ class CampaignExecutionService:
                                 "Campaign account worker failed independently (error=%s)",
                                 type(result).__name__,
                             )
-                            self._fail_account_remaining(campaign, account_id, type(result).__name__)
+                            await self._storage_io(self._fail_account_remaining, campaign, account_id, type(result).__name__)
             else:
                 results = await asyncio.gather(*(
                     self._run_normal_account(campaign, account_id, runtime)
@@ -751,7 +762,7 @@ class CampaignExecutionService:
                 for account_id, result in zip(account_ids, results):
                     if isinstance(result, Exception):
                         logger.warning("Campaign account worker failed independently (error=%s)", type(result).__name__)
-                        self._fail_account_remaining(campaign, account_id, type(result).__name__)
+                        await self._storage_io(self._fail_account_remaining, campaign, account_id, type(result).__name__)
             latest = await self._get_async(campaign_id) or {}
             if runtime.stop.is_set():
                 status, operation = "stopped", "stopped"
@@ -778,7 +789,7 @@ class CampaignExecutionService:
                             break
                         if int(task.get("next_cycle", 1)) > total_cycles:
                             continue
-                        target = self.targets.get(str(target_id)) or {}
+                        target = await self._storage_io(self.targets.get, str(target_id)) or {}
                         daily_limit = (
                             self.daily_limit_service.active_for(
                                 str(account_id), target.get("telegram_user_id"),
@@ -921,12 +932,12 @@ class CampaignExecutionService:
                 await asyncio.gather(*(run_target(target_id) for target_id in target_ids))
                 return
             if self._normal_suspension_requested(runtime, account_id):
-                self._suspend_normal_account(campaign, account_id, runtime)
+                await self._storage_io(self._suspend_normal_account, campaign, account_id, runtime)
                 return
             eligible_targets: list[tuple[str, dict]] = []
             for target_id in target_ids:
                 if self._normal_suspension_requested(runtime, account_id):
-                    self._suspend_normal_account(campaign, account_id, runtime)
+                    await self._storage_io(self._suspend_normal_account, campaign, account_id, runtime)
                     return
                 task = await self._task_for_async(campaign["id"], account_id, target_id)
                 if task is None:
@@ -935,9 +946,9 @@ class CampaignExecutionService:
                     )
                 if task.get("status") == "restricted":
                     continue
-                target = self.targets.get(target_id)
+                target = await self._storage_io(self.targets.get, target_id)
                 if target is None or target.get("opted_in") is not True:
-                    self._fail_target_remaining(campaign, account_id, target_id, "target_not_opted_in")
+                    await self._storage_io(self._fail_target_remaining, campaign, account_id, target_id, "target_not_opted_in")
                     continue
                 try:
                     restriction = await self._restriction_for_async(
@@ -945,18 +956,18 @@ class CampaignExecutionService:
                     )
                 except Exception as exc:
                     logger.warning("Could not check account-target restriction (error=%s)", type(exc).__name__)
-                    self._fail_target_remaining(campaign, account_id, target_id, "restriction_store_unavailable")
+                    await self._storage_io(self._fail_target_remaining, campaign, account_id, target_id, "restriction_store_unavailable")
                     # An unavailable restriction store makes eligibility unknown.
                     for remaining_id in target_ids:
                         if remaining_id != target_id:
-                            self._fail_target_remaining(campaign, account_id, remaining_id, "restriction_store_unavailable")
+                            await self._storage_io(self._fail_target_remaining, campaign, account_id, remaining_id, "restriction_store_unavailable")
                     return
                 if restriction is not None:
-                    self._mark_target_restricted(campaign, account_id, target_id, restriction)
+                    await self._storage_io(self._mark_target_restricted, campaign, account_id, target_id, restriction)
                     continue
                 detected = self.ban_detection.result_for(account_id, target_id)
                 if detected is not None:
-                    self._mark_target_restricted(campaign, account_id, target_id, detected)
+                    await self._storage_io(self._mark_target_restricted, campaign, account_id, target_id, detected)
                     continue
                 if int(task.get("next_cycle", 1)) > int(campaign.get("total_cycles", 1)):
                     continue
@@ -974,21 +985,21 @@ class CampaignExecutionService:
             if not eligible_targets:
                 return
 
-            account = self.accounts.get(account_id)
+            account = await self._storage_io(self.accounts.get, account_id)
             if account is None or account.get("authenticated") is not True:
-                self._fail_account_remaining(campaign, account_id, "account_not_authenticated")
+                await self._storage_io(self._fail_account_remaining, campaign, account_id, "account_not_authenticated")
                 return
             try:
                 if not await self.client_manager.is_connected(account_id):
                     if not await self.client_manager.connect(account_id):
-                        self._fail_account_remaining(campaign, account_id, "account_connection_failed")
+                        await self._storage_io(self._fail_account_remaining, campaign, account_id, "account_connection_failed")
                         return
                 client = self.client_manager.get_client(account_id)
                 if client is None or not await self.client_manager.is_authorized(account_id):
-                    self._fail_account_remaining(campaign, account_id, "account_not_authorized")
+                    await self._storage_io(self._fail_account_remaining, campaign, account_id, "account_not_authorized")
                     return
             except Exception as exc:
-                self._fail_account_remaining(campaign, account_id, type(exc).__name__)
+                await self._storage_io(self._fail_account_remaining, campaign, account_id, type(exc).__name__)
                 return
 
             for target_id, target in eligible_targets:
@@ -1002,31 +1013,33 @@ class CampaignExecutionService:
                         account_id, target_id, target,
                     )
                 except Exception:
-                    self._fail_target_remaining(campaign, account_id, target_id, "restriction_store_unavailable")
+                    await self._storage_io(self._fail_target_remaining, campaign, account_id, target_id, "restriction_store_unavailable")
                     continue
                 if restriction is not None:
-                    self._mark_target_restricted(campaign, account_id, target_id, restriction)
+                    await self._storage_io(self._mark_target_restricted, campaign, account_id, target_id, restriction)
                     continue
                 detected = self.ban_detection.result_for(account_id, target_id)
                 if detected is not None:
-                    self._mark_target_restricted(campaign, account_id, target_id, detected)
+                    await self._storage_io(self._mark_target_restricted, campaign, account_id, target_id, detected)
                     continue
                 try:
                     entity = await client.get_entity(target["username"])
                 except Exception as exc:
-                    self._fail_target_remaining(campaign, account_id, target_id, type(exc).__name__)
+                    await self._storage_io(self._fail_target_remaining, campaign, account_id, target_id, type(exc).__name__)
                     continue
                 if getattr(entity, "bot", None) is not True:
-                    self._fail_target_remaining(campaign, account_id, target_id, "target_is_not_a_bot")
+                    await self._storage_io(self._fail_target_remaining, campaign, account_id, target_id, "target_is_not_a_bot")
                     continue
                 bot_id = int(getattr(entity, "id"))
                 if target.get("telegram_user_id") != bot_id:
-                    target = self.targets.update(target_id, {"telegram_user_id": bot_id})
+                    target = await self._storage_io(
+                        self.targets.update, target_id, {"telegram_user_id": bot_id},
+                    )
                 restriction = await self._restriction_for_async(
                     account_id, target_id, target, target_bot_id=bot_id,
                 )
                 if restriction is not None:
-                    self._mark_target_restricted(campaign, account_id, target_id, restriction)
+                    await self._storage_io(self._mark_target_restricted, campaign, account_id, target_id, restriction)
                     continue
 
                 recovery_task = await self._task_for_async(campaign["id"], account_id, target_id)
@@ -1057,7 +1070,7 @@ class CampaignExecutionService:
                 next_cycle = int(initial_task.get("next_cycle", 1))
                 for cycle in range(next_cycle, int(campaign["total_cycles"]) + 1):
                     if self._normal_suspension_requested(runtime, account_id):
-                        self._suspend_normal_account(campaign, account_id, runtime)
+                        await self._storage_io(self._suspend_normal_account, campaign, account_id, runtime)
                         return
                     if runtime.stop.is_set() or runtime.pause.is_set():
                         return
@@ -1070,7 +1083,7 @@ class CampaignExecutionService:
                         break
                     detected = self.ban_detection.result_for(account_id, target_id)
                     if detected is not None:
-                        self._mark_target_restricted(campaign, account_id, target_id, detected)
+                        await self._storage_io(self._mark_target_restricted, campaign, account_id, target_id, detected)
                         break
                     # Record which cycle is being prepared before reconnecting.
                     # If that reconnect fails, the failure is attributed to this
@@ -1089,11 +1102,13 @@ class CampaignExecutionService:
                             client = self.client_manager.get_client(account_id)
                             entity = await client.get_entity(target["username"])
                             if getattr(entity, "bot", None) is not True:
-                                self._fail_target_remaining(campaign, account_id, target_id, "target_is_not_a_bot")
+                                await self._storage_io(self._fail_target_remaining, campaign, account_id, target_id, "target_is_not_a_bot")
                                 break
                             bot_id = int(getattr(entity, "id"))
                             if target.get("telegram_user_id") != bot_id:
-                                target = self.targets.update(target_id, {"telegram_user_id": bot_id})
+                                target = await self._storage_io(
+                                    self.targets.update, target_id, {"telegram_user_id": bot_id},
+                                )
                         except Exception as exc:
                             await self._finish_task_async(
                                 task, success=False, error=type(exc).__name__,
@@ -1103,7 +1118,7 @@ class CampaignExecutionService:
                         account_id, target_id, target, target_bot_id=bot_id,
                     )
                     if restriction is not None:
-                        self._mark_target_restricted(campaign, account_id, target_id, restriction)
+                        await self._storage_io(self._mark_target_restricted, campaign, account_id, target_id, restriction)
                         break
                     self.ban_detection.watch_target(
                         account_id, target_id, str(target["username"]), client, entity,
@@ -1118,7 +1133,7 @@ class CampaignExecutionService:
                     finally:
                         self.ban_detection.stop_watching_target(client, entity)
                 if self._normal_suspension_requested(runtime, account_id):
-                    self._suspend_normal_account(campaign, account_id, runtime)
+                    await self._storage_io(self._suspend_normal_account, campaign, account_id, runtime)
                     return
 
     async def _execute_cycle(self, campaign: dict, task: dict, client, entity, cycle: int, runtime: _Runtime) -> bool:
@@ -1127,7 +1142,7 @@ class CampaignExecutionService:
         target_id = task["target_id"]
         content = await self._target_content_config_async(campaign, str(target_id))
         if content is None:
-            self._fail_target_remaining(campaign, account_id, target_id, "campaign_content_unavailable")
+            await self._storage_io(self._fail_target_remaining, campaign, account_id, target_id, "campaign_content_unavailable")
             return False
         ban_event = self._ban_events.setdefault((str(account_id), str(target_id)), asyncio.Event())
         verification_event = self._verification_events.setdefault(
@@ -1280,7 +1295,7 @@ class CampaignExecutionService:
             await self._notify(runtime, await self._get_async(campaign_id))
             return False
         except _TargetOptedOut:
-            self._fail_target_remaining(campaign, account_id, target_id, "target_opted_out")
+            await self._storage_io(self._fail_target_remaining, campaign, account_id, target_id, "target_opted_out")
             await self._notify(runtime, await self._get_async(campaign_id))
             return False
         except _VerificationPaused:
@@ -1298,20 +1313,22 @@ class CampaignExecutionService:
             restriction = self.ban_detection.result_for(account_id, target_id)
             if restriction is None:
                 try:
-                    restriction = self._task_restriction({"account_id": account_id, "target_id": target_id})
+                    restriction = await self._storage_io(
+                        self._task_restriction, {"account_id": account_id, "target_id": target_id},
+                    )
                 except Exception:
                     restriction = None
-            self._mark_target_restricted(campaign, account_id, target_id, restriction)
+            await self._storage_io(self._mark_target_restricted, campaign, account_id, target_id, restriction)
             await self._notify(runtime, await self._get_async(campaign_id))
             return False
         except _RestrictionCheckUnavailable:
-            self._fail_target_remaining(campaign, account_id, target_id, "restriction_store_unavailable")
+            await self._storage_io(self._fail_target_remaining, campaign, account_id, target_id, "restriction_store_unavailable")
             await self._notify(runtime, await self._get_async(campaign_id))
             return False
         except FloodWaitError as exc:
             if self.ban_detection.result_for(account_id, target_id) is not None:
                 await self._await_restriction_persistence(account_id, target_id)
-                self._mark_target_restricted(
+                await self._storage_io(self._mark_target_restricted,
                     campaign, account_id, target_id, self.ban_detection.result_for(account_id, target_id)
                 )
                 await self._notify(runtime, await self._get_async(campaign_id))
@@ -1367,7 +1384,7 @@ class CampaignExecutionService:
         except Exception as exc:
             if self.ban_detection.result_for(account_id, target_id) is not None:
                 await self._await_restriction_persistence(account_id, target_id)
-                self._mark_target_restricted(
+                await self._storage_io(self._mark_target_restricted,
                     campaign, account_id, target_id, self.ban_detection.result_for(account_id, target_id)
                 )
                 await self._notify(runtime, await self._get_async(campaign_id))
@@ -1386,14 +1403,16 @@ class CampaignExecutionService:
         account_id = str(task.get("account_id", ""))
         target_id = str(task.get("target_id", ""))
         try:
-            if not self._is_target_opted_in(target_id):
+            if not await self._storage_io(self._is_target_opted_in, target_id):
                 return
-            if self._task_restriction({"account_id": account_id, "target_id": target_id}) is not None:
+            if await self._storage_io(
+                self._task_restriction, {"account_id": account_id, "target_id": target_id},
+            ) is not None:
                 return
         except Exception:
             # Fail closed: cleanup is an operation against the target too.
             return
-        target = self.targets.get(target_id)
+        target = await self._storage_io(self.targets.get, target_id)
         client = self.client_manager.get_client(account_id)
         if target is None:
             return
@@ -1435,20 +1454,24 @@ class CampaignExecutionService:
     async def _set_task_async(
         self, campaign: dict, account_id: str, target_id: str, values: dict,
     ) -> dict:
-        async with self._campaign_state_lock:
+        async with self._campaign_state_lock_for(str(campaign["id"])):
             return await self._storage_io(
                 self._set_task, campaign, account_id, target_id, values,
             )
 
     async def _ensure_tasks_async(self, campaign: dict) -> None:
-        async with self._campaign_state_lock:
+        async with self._campaign_state_lock_for(str(campaign["id"])):
             await self._storage_io(self._ensure_tasks, campaign)
 
     async def _refresh_progress_async(self, campaign_id: str, **kwargs) -> dict:
-        async with self._campaign_state_lock:
+        async with self._campaign_state_lock_for(str(campaign_id)):
             return await self._storage_io(
                 self._refresh_progress, campaign_id, **kwargs,
             )
+
+    def _campaign_state_lock_for(self, campaign_id: str) -> asyncio.Lock:
+        """Serialize related state changes per campaign, not across all campaigns."""
+        return self._campaign_state_locks.setdefault(str(campaign_id), asyncio.Lock())
 
     async def _set_current_async(
         self, campaign_id: str, account_id: str, target_id: str,
@@ -1616,7 +1639,7 @@ class CampaignExecutionService:
     async def _finish_task_async(
         self, task: dict, *, success: bool, error: str | None = None,
     ) -> None:
-        async with self._campaign_state_lock:
+        async with self._campaign_state_lock_for(str(task.get("campaign_id", ""))):
             completed = await self._storage_io(
                 self._finish_task_persist, task, success=success, error=error,
             )
@@ -2162,13 +2185,13 @@ class CampaignExecutionService:
         key = self._verification_key(campaign_id, str(account_id), str(target_id))
         lookup_started_monotonic_ns = time.monotonic_ns()
         record = self._active_verification_record(campaign_id, str(account_id), str(target_id))
-        target = self.targets.get(str(target_id))
+        target = await self._storage_io(self.targets.get, str(target_id))
         sender_id = getattr(event, "sender_id", None)
         try:
             expected_bot_id = int((target or {}).get("telegram_user_id"))
         except (TypeError, ValueError):
             expected_bot_id = None
-        task = self._task_for(campaign_id, str(account_id), str(target_id))
+        task = await self._task_for_async(campaign_id, str(account_id), str(target_id))
         lookup_completed_monotonic_ns = time.monotonic_ns()
         registered_monotonic_ns = self._verification_registered_monotonic_ns.get(key)
         bot_match = expected_bot_id is not None and sender_id == expected_bot_id
@@ -2421,7 +2444,7 @@ class CampaignExecutionService:
     async def _mark_daily_limit_task_async(self, task: dict, record: dict) -> None:
         campaign_id = str(task.get("campaign_id", ""))
         task_id = str(task["id"])
-        async with self._campaign_state_lock:
+        async with self._campaign_state_lock_for(campaign_id):
             await self._storage_io(
                 self._task_store(campaign_id).update,
                 task_id,
